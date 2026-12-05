@@ -4,7 +4,10 @@ use crate::{
         AGGREGATED_TPROXY_LOCAL_PREFIX_BYTES, AGGREGATED_TPROXY_MAX_CHANNELS, ChannelManager,
         NON_AGGREGATED_TPROXY_MAX_CHANNELS, PendingChannelRequest, max_target::UpstreamMaxTarget,
     },
-    utils::{AGGREGATED_CHANNEL_ID, AggregatedState, aggregated_upstream_user_identity},
+    utils::{
+        AGGREGATED_CHANNEL_ID, AGGREGATED_CHANNEL_REQUEST_ID, AggregatedState,
+        aggregated_upstream_user_identity,
+    },
 };
 use std::time::Instant;
 use stratum_apps::{
@@ -180,14 +183,6 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                     );
                     TproxyError::fallback(TproxyErrorKind::OpenMiningChannelError)
                 })?;
-                let new_extranonce_prefix = allocator
-                    .allocate_extended(downstream_extranonce_len)
-                    .map_err(|e| {
-                        error!("Failed to allocate extended extranonce prefix: {:?}", e);
-                        TproxyError::fallback(TproxyErrorKind::OpenMiningChannelError)
-                    })?;
-                let downstream_extranonce_prefix_bytes: Vec<u8> =
-                    new_extranonce_prefix.as_bytes().to_vec();
 
                 // Store the upstream extended channel under AGGREGATED_CHANNEL_ID.
                 // Other parts of the translator (job forwarding, target
@@ -223,31 +218,57 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 self.extended_channels
                     .insert(AGGREGATED_CHANNEL_ID, upstream_channel);
 
-                // Hand the allocator-minted prefix to the downstream channel
-                // directly — its RAII release frees the bitmap slot on
-                // channel drop. Widen `AllocatedExtranoncePrefix` to the
-                // loose `ExtranoncePrefix` expected by the client-side
-                // channel constructor; the allocation record (including
-                // the bitmap back-reference) is preserved.
-                let new_downstream_extended_channel = ExtendedChannel::new(
-                    1,
-                    user_identity.clone(),
-                    new_extranonce_prefix.into(),
-                    target,
-                    nominal_hashrate,
-                    true,
-                    downstream_extranonce_len as u16,
-                    self.max_past_jobs,
-                )
-                .map_err(|e| {
-                    error!(
-                        "Upstream OpenExtendedMiningChannelSuccess rejected: {:?}",
-                        e
-                    );
-                    TproxyError::fallback(TproxyErrorKind::OpenMiningChannelError)
-                })?;
-                self.extended_channels
-                    .insert(1, new_downstream_extended_channel);
+                // The channel tProxy opens on its own, before any miner connects, answers no miner.
+                // Otherwise the miner whose request opened it gets the first downstream channel.
+                let miner_success = if m.request_id == AGGREGATED_CHANNEL_REQUEST_ID {
+                    None
+                } else {
+                    let new_extranonce_prefix = allocator
+                        .allocate_extended(downstream_extranonce_len)
+                        .map_err(|e| {
+                            error!("Failed to allocate extended extranonce prefix: {:?}", e);
+                            TproxyError::fallback(TproxyErrorKind::OpenMiningChannelError)
+                        })?;
+                    let downstream_extranonce_prefix_bytes: Vec<u8> =
+                        new_extranonce_prefix.as_bytes().to_vec();
+
+                    // Hand the allocator-minted prefix to the downstream channel
+                    // directly — its RAII release frees the bitmap slot on
+                    // channel drop. Widen `AllocatedExtranoncePrefix` to the
+                    // loose `ExtranoncePrefix` expected by the client-side
+                    // channel constructor; the allocation record (including
+                    // the bitmap back-reference) is preserved.
+                    let new_downstream_extended_channel = ExtendedChannel::new(
+                        1,
+                        user_identity.clone(),
+                        new_extranonce_prefix.into(),
+                        target,
+                        nominal_hashrate,
+                        true,
+                        downstream_extranonce_len as u16,
+                        self.max_past_jobs,
+                    )
+                    .map_err(|e| {
+                        error!(
+                            "Upstream OpenExtendedMiningChannelSuccess rejected: {:?}",
+                            e
+                        );
+                        TproxyError::fallback(TproxyErrorKind::OpenMiningChannelError)
+                    })?;
+                    self.extended_channels
+                        .insert(1, new_downstream_extended_channel);
+
+                    Some(OpenExtendedMiningChannelSuccessOwned {
+                        request_id: m.request_id,
+                        channel_id: 1,
+                        extranonce_prefix: downstream_extranonce_prefix_bytes
+                            .try_into()
+                            .map_err(TproxyError::shutdown)?,
+                        extranonce_size: downstream_extranonce_len as u16,
+                        target: m.target.clone(),
+                        group_channel_id: m.group_channel_id,
+                    })
+                };
                 // Keep the allocator alive; subsequent downstream channels in
                 // this aggregated upstream draw from the same allocator and
                 // share rewriting reads `upstream_prefix_len()` from it.
@@ -257,20 +278,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                 self.aggregated_channel_state
                     .set(AggregatedState::Connected);
 
-                let new_open_extended_mining_channel_success =
-                    OpenExtendedMiningChannelSuccessOwned {
-                        request_id: m.request_id,
-                        channel_id: 1,
-                        extranonce_prefix: downstream_extranonce_prefix_bytes
-                            .try_into()
-                            .map_err(TproxyError::shutdown)?,
-                        extranonce_size: downstream_extranonce_len as u16,
-                        target: m.target.clone(),
-                        group_channel_id: m.group_channel_id,
-                    };
-                Ok::<OpenExtendedMiningChannelSuccessOwned, Self::Error>(
-                    new_open_extended_mining_channel_success,
-                )
+                Ok::<Option<OpenExtendedMiningChannelSuccessOwned>, Self::Error>(miner_success)
             } else {
                 // Non-aggregated: we asked upstream for exactly
                 // `downstream_extranonce_len` (no widening, since each
@@ -400,26 +408,28 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
                         target: m.target.clone(),
                         group_channel_id: m.group_channel_id,
                     };
-                Ok::<OpenExtendedMiningChannelSuccessOwned, Self::Error>(
+                Ok::<Option<OpenExtendedMiningChannelSuccessOwned>, Self::Error>(Some(
                     new_open_extended_mining_channel_success,
-                )
+                ))
             }
         }?;
 
-        self.channel_manager_io
-            .sv1_server_sender
-            .send(MiningOwned::OpenExtendedMiningChannelSuccess(
-                success.clone(),
-            ))
-            .await
-            .map_err(|e| {
-                error!("Failed to send OpenExtendedMiningChannelSuccess: {:?}", e);
-                TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
-            })?;
-        self.sv1_advertised_extranonce_prefixes.insert(
-            success.channel_id,
-            success.extranonce_prefix.to_owned_bytes(),
-        );
+        if let Some(success) = success {
+            self.channel_manager_io
+                .sv1_server_sender
+                .send(MiningOwned::OpenExtendedMiningChannelSuccess(
+                    success.clone(),
+                ))
+                .await
+                .map_err(|e| {
+                    error!("Failed to send OpenExtendedMiningChannelSuccess: {:?}", e);
+                    TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
+                })?;
+            self.sv1_advertised_extranonce_prefixes.insert(
+                success.channel_id,
+                success.extranonce_prefix.to_owned_bytes(),
+            );
+        }
 
         // In aggregated mode, serve downstream requests buffered while the upstream channel was
         // being established.
@@ -1626,6 +1636,49 @@ mod tests {
                 Ok(MiningOwned::OpenExtendedMiningChannelSuccess(success)) if success.channel_id == channel_id
             ));
         }
+    }
+
+    // The shared channel that aggregated mode opens before any miner connects answers no miner,
+    // and a miner whose request waited for it gets the first downstream channel once it opens.
+    #[tokio::test]
+    async fn aggregated_channel_opened_without_a_miner_serves_waiting_miners() {
+        let (mut manager, sv1_server_receiver) = channel_manager_with_mode(TproxyMode::Aggregated);
+        let max_target = Target::from_le_bytes([0xff; 32]);
+        manager
+            .aggregated_channel_state
+            .set(AggregatedState::Pending);
+        manager.pending_downstream_channels.insert(
+            AGGREGATED_CHANNEL_REQUEST_ID as DownstreamId,
+            pending_request("user", 1.0, 4, max_target),
+        );
+        manager
+            .pending_downstream_channels
+            .insert(1, pending_request("user.miner1", 1.0, 4, max_target));
+
+        manager
+            .handle_open_extended_mining_channel_success(
+                None,
+                open_success(AGGREGATED_CHANNEL_REQUEST_ID, 7, 100, 0xaa, 12),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(manager.aggregated_channel_state.get() == AggregatedState::Connected);
+        assert_eq!(
+            manager
+                .extended_channels
+                .with(&AGGREGATED_CHANNEL_ID, |channel| channel.get_channel_id()),
+            Some(7)
+        );
+        assert!(manager.pending_downstream_channels.is_empty());
+        let mut successes = Vec::new();
+        while let Ok(message) = sv1_server_receiver.try_recv() {
+            if let MiningOwned::OpenExtendedMiningChannelSuccess(success) = message {
+                successes.push((success.request_id, success.channel_id));
+            }
+        }
+        assert_eq!(successes, vec![(1, 1)]);
     }
 
     #[tokio::test]

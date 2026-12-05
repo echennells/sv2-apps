@@ -2263,6 +2263,65 @@ async fn tproxy_sends_single_open_extended_mining_channel_in_aggregated_mode() {
     shutdown_all!(pool, tproxy);
 }
 
+// In aggregated mode tProxy opens the shared upstream channel right after `SetupConnection`, as
+// the Mining Protocol expects of a client, before any SV1 miner connects. A miner that connects
+// later mines on that channel without another one being opened.
+#[tokio::test]
+async fn aggregated_translator_opens_channel_before_any_miner_connects() {
+    start_tracing();
+    let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool_translator_sniffer, pool_translator_sniffer_addr) =
+        start_sniffer("0", pool_addr, false, vec![], None);
+    let (tproxy, tproxy_addr, _) = start_sv2_translator(
+        &[pool_translator_sniffer_addr],
+        true,
+        vec![],
+        vec![],
+        None,
+        false,
+    )
+    .await;
+
+    pool_translator_sniffer
+        .wait_for_message_type(
+            MessageDirection::ToDownstream,
+            MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
+        )
+        .await;
+    pool_translator_sniffer
+        .wait_for_message_type_and_clean_queue(
+            MessageDirection::ToUpstream,
+            MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL,
+        )
+        .await;
+    pool_translator_sniffer
+        .wait_for_message_type(
+            MessageDirection::ToDownstream,
+            MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS,
+        )
+        .await;
+
+    let (_minerd_process, _minerd_addr) = start_minerd(tproxy_addr, None, None, false).await;
+    pool_translator_sniffer
+        .wait_for_message_type(
+            MessageDirection::ToUpstream,
+            MESSAGE_TYPE_SUBMIT_SHARES_EXTENDED,
+        )
+        .await;
+    assert!(
+        pool_translator_sniffer
+            .assert_message_not_present(
+                MessageDirection::ToUpstream,
+                MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL,
+                Duration::from_secs(1)
+            )
+            .await
+    );
+
+    shutdown_all!(pool, tproxy);
+}
+
 // This test verifies whether we can spawn multiple tproxy in the
 // same process.
 //

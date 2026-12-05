@@ -502,6 +502,16 @@ impl TranslatorRuntime<UpstreamReady> {
     /// Activates the background execution loops of the SV1 server, [`ChannelManager`], and
     /// monitoring server, transitioning the runtime to [`Running`].
     pub(super) async fn start_services(self) -> Result<TranslatorRuntime<Running>, BootstrapError> {
+        // Queued ahead of anything a miner sends, so it is the request that opens the shared
+        // channel.
+        if self.tproxy_mode.is_aggregated() {
+            info!("Opening the aggregated upstream channel...");
+            if let Err(e) = self.state.sv1_server.open_aggregated_channel().await {
+                error!("Failed to request the aggregated upstream channel: {e:?}");
+                return Err(BootstrapError::from((e.kind, self)));
+            }
+        }
+
         info!("Launching SV1 server...");
         if let Err(e) = self
             .state

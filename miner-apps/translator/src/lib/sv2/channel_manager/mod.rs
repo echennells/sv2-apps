@@ -156,14 +156,15 @@ pub struct ChannelManager {
     pub required_extensions: Vec<u16>,
     /// Past jobs retained per channel; `None` uses the `channels_sv2` default.
     pub max_past_jobs: Option<usize>,
-    /// Downstream channel requests waiting for their upstream channel to open, by request ID.
+    /// Channel requests waiting for their upstream channel to open, by request ID.
     ///
     /// Semantics differ depending on the operating mode:
     ///
     /// 1. Aggregated mode:
-    ///    - Stores the initial downstream request that triggers the single upstream channel open.
-    ///    - Buffers additional downstream open-channel requests received while awaiting the
-    ///      upstream `OpenExtendedMiningChannelSuccess`.
+    ///    - Stores tProxy's own request for the shared upstream channel under
+    ///      `AGGREGATED_CHANNEL_REQUEST_ID`. It belongs to no downstream, and only the upstream
+    ///      `OpenExtendedMiningChannelSuccess` that answers it removes it.
+    ///    - Buffers downstream open-channel requests received while awaiting that success.
     ///
     /// 2. Non-aggregated mode:
     ///    - Stores all downstreams that are currently waiting for their corresponding upstream

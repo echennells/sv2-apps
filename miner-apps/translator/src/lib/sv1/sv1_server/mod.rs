@@ -26,7 +26,8 @@ use crate::{
         job_store::Sv1JobStore,
     },
     utils::{
-        AGGREGATED_CHANNEL_ID, KEEPALIVE_JOB_ID_DELIMITER, SubmitShareWithChannelId, TproxyMode,
+        AGGREGATED_CHANNEL_ID, AGGREGATED_CHANNEL_REQUEST_ID, KEEPALIVE_JOB_ID_DELIMITER,
+        SubmitShareWithChannelId, TproxyMode,
     },
 };
 use async_channel::{Receiver, RecvError, Sender, unbounded};
@@ -445,7 +446,7 @@ impl Sv1Server {
             keepalive_job_id_counter: Arc::new(AtomicU32::new(0)),
             aggregated_job_mutation_time: SharedLock::new(None),
             downstream_id_factory: Arc::new(AtomicUsize::new(1)),
-            request_id_factory: Arc::new(AtomicU32::new(1)),
+            request_id_factory: Arc::new(AtomicU32::new(AGGREGATED_CHANNEL_REQUEST_ID + 1)),
             downstreams: SharedMap::new(),
             #[cfg(feature = "monitoring")]
             miner_telemetry: MinerTelemetryState::new(),
@@ -1445,7 +1446,6 @@ impl Sv1Server {
         request_id: RequestId,
         downstream_id: DownstreamId,
     ) -> TproxyResult<(), error::Sv1Server> {
-        let config = &self.config.downstream_difficulty_config;
         if !self.downstreams.contains_key(&downstream_id) {
             warn!(
                 "Downstream {} disconnected before channel could be opened, skipping",
@@ -1457,6 +1457,41 @@ impl Sv1Server {
             ));
         }
 
+        let miner_id = self.miner_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let user_identity = self.user_identity();
+        // SRI patterns use `/`-delimited segments for payout mode parsing, so appending
+        // a suffix would break pool-side validation.
+        // See: https://github.com/stratum-mining/sv2-apps/issues/369
+        let user_identity = if user_identity.starts_with("sri/") {
+            user_identity.clone()
+        } else {
+            format!("{user_identity}.miner{miner_id}")
+        };
+
+        self.send_open_channel_request(request_id, user_identity)
+            .await
+    }
+
+    /// Asks the channel manager to open the upstream channel that every miner shares in aggregated
+    /// mode, before any miner connects.
+    ///
+    /// The Mining Protocol expects a client to open channels right after `SetupConnection.Success`,
+    /// and lets the server close a connection that opens none within a reasonable period. Opening
+    /// the shared channel up front keeps tProxy connected to such an upstream while no miner is
+    /// connected. Miners that connect before the channel opens are served once it does.
+    pub(crate) async fn open_aggregated_channel(&self) -> TproxyResult<(), error::Sv1Server> {
+        self.send_open_channel_request(AGGREGATED_CHANNEL_REQUEST_ID, self.user_identity().clone())
+            .await
+    }
+
+    // Sends an `OpenExtendedMiningChannel` for `user_identity` to the channel manager, with the
+    // hashrate, `max_target` and extranonce size that the configuration gives every miner.
+    async fn send_open_channel_request(
+        &self,
+        request_id: RequestId,
+        user_identity: String,
+    ) -> TproxyResult<(), error::Sv1Server> {
+        let config = &self.config.downstream_difficulty_config;
         let hashrate = config.min_individual_miner_hashrate as f64;
         let shares_per_min = config.shares_per_minute as f64;
         let min_extranonce_size = self.config.downstream_extranonce2_size;
@@ -1470,20 +1505,9 @@ impl Sv1Server {
             Target::from_le_bytes([0xff; 32])
         };
 
-        let miner_id = self.miner_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let user_identity = self.user_identity();
-        // SRI patterns use `/`-delimited segments for payout mode parsing, so appending
-        // a suffix would break pool-side validation.
-        // See: https://github.com/stratum-mining/sv2-apps/issues/369
-        let user_identity = if user_identity.starts_with("sri/") {
-            user_identity.clone()
-        } else {
-            format!("{user_identity}.miner{miner_id}")
-        };
-
         let open_channel_msg = build_sv2_open_extended_mining_channel(
             request_id,
-            user_identity.clone(),
+            user_identity,
             hashrate as Hashrate,
             max_target,
             min_extranonce_size,
@@ -4493,6 +4517,28 @@ mod tests {
         );
         server.set_user_identity("test_user".to_string());
         (server, to_server, from_server)
+    }
+
+    // The shared channel of aggregated mode is requested under its reserved request ID with the
+    // configured user identity, which no miner request can take.
+    #[tokio::test]
+    async fn aggregated_channel_request_uses_the_reserved_request_id() {
+        let (server, _to_server, from_server) = server_with_channels(true);
+        server.open_aggregated_channel().await.unwrap();
+
+        let (MiningOwned::OpenExtendedMiningChannel(open), worker_name) =
+            from_server.try_recv().unwrap()
+        else {
+            panic!("expected channel open");
+        };
+        assert_eq!(open.request_id, AGGREGATED_CHANNEL_REQUEST_ID);
+        assert_eq!(open.user_identity.as_utf8_or_hex(), "test_user");
+        assert_eq!(open.min_extranonce_size, 4);
+        assert!(worker_name.is_none());
+        assert_ne!(
+            server.request_id_factory.load(Ordering::Relaxed),
+            AGGREGATED_CHANNEL_REQUEST_ID
+        );
     }
 
     /// Feeds a `SetNewPrevHash` and a job for `channel_id`, as the channel manager would.

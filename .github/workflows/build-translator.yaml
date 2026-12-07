@@ -13,10 +13,8 @@ jobs:
     strategy:
       matrix:
         include:
-          - name: main-6537b02
-            ref: 6537b0290f4741bc90aac9194151e0874b2bbba9
-          - name: fix-5d687c5
-            ref: 5d687c59999561876afaa3ab9314bc6f4db5fea7
+          - name: fix-fd457a7
+            ref: fd457a78fcb120c149befa486168e2b36719985e
     steps:
       - uses: actions/checkout@v4
         with:

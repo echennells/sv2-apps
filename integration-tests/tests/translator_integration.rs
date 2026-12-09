@@ -12,7 +12,8 @@ use integration_tests_sv2::{
 use stratum_apps::{
     config_helpers::CoinbaseRewardScript,
     stratum_core::{
-        bitcoin::{Amount, TxOut, consensus::serialize},
+        bitcoin::{Amount, Target, TxOut, consensus::serialize},
+        channels_sv2::target::hash_rate_to_target,
         mining_sv2::*,
     },
     upstream_selector::ATTEMPTS_PER_UPSTREAM,
@@ -2362,6 +2363,110 @@ async fn aggregated_translator_opens_channel_before_any_miner_connects() {
     );
 
     shutdown_all!(pool, tproxy);
+}
+
+// Without vardiff the shared channel is opened the same way, declaring no hashrate and bound by
+// the target of the configured minimum. As tProxy does not estimate a miner's hashrate then, a
+// miner counts as the configured minimum when its channel opens, and the shared channel declares
+// no hashrate again once the miner leaves.
+#[tokio::test]
+async fn aggregated_translator_without_vardiff_updates_the_channel_as_a_miner_joins_and_leaves() {
+    start_tracing();
+    let (_tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
+    let (pool, pool_addr, _) = start_pool(sv2_tp_config(tp_addr), vec![], vec![], false).await;
+    let (pool_translator_sniffer, pool_translator_sniffer_addr) =
+        start_sniffer("0", pool_addr, false, vec![], None);
+
+    // Started here rather than through the harness, which always enables vardiff.
+    let min_hashrate = 1.0e12;
+    let shares_per_minute = 6.0;
+    let tproxy_addr = get_available_address();
+    let config = translator_sv2::config::TranslatorConfig::new(
+        vec![translator_sv2::config::Upstream::new(
+            pool_translator_sniffer_addr.ip().to_string(),
+            pool_translator_sniffer_addr.port(),
+            TEST_AUTHORITY_PUBLIC_KEY
+                .parse()
+                .expect("the test authority key is valid"),
+            "user_identity".to_string(),
+        )],
+        tproxy_addr.ip().to_string(),
+        tproxy_addr.port(),
+        translator_sv2::config::DownstreamDifficultyConfig::new(
+            min_hashrate,
+            shares_per_minute,
+            false,
+            60,
+        ),
+        2,
+        2,
+        4,
+        false,
+        true,
+        vec![],
+        vec![],
+        None,
+        None,
+    );
+    let tproxy = translator_sv2::TranslatorSv2::new(config);
+    tokio::spawn({
+        let tproxy = tproxy.clone();
+        async move { _ = tproxy.start().await }
+    });
+    let bound = hash_rate_to_target(min_hashrate as f64, shares_per_minute as f64).unwrap();
+
+    pool_translator_sniffer
+        .wait_for_message_type(
+            MessageDirection::ToUpstream,
+            MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL,
+        )
+        .await;
+    let open = loop {
+        match pool_translator_sniffer.next_message_from_downstream() {
+            Some((
+                _,
+                AnyMessageOwned::Mining(parsers_sv2::MiningOwned::OpenExtendedMiningChannel(msg)),
+            )) => break msg,
+            Some(_) => continue,
+            None => panic!("Expected OpenExtendedMiningChannel message"),
+        }
+    };
+    assert_eq!(open.nominal_hash_rate, 0.0);
+    assert_eq!(Target::from_le_bytes(open.max_target.to_array()), bound);
+
+    let (minerd_process, _minerd_addr) = start_minerd(tproxy_addr, None, None, false).await;
+    assert_eq!(
+        next_update_channel(&pool_translator_sniffer).await,
+        (min_hashrate, bound)
+    );
+
+    drop(minerd_process);
+    assert_eq!(
+        next_update_channel(&pool_translator_sniffer).await,
+        (0.0, bound)
+    );
+
+    shutdown_all!(pool, tproxy);
+}
+
+/// Waits for the next `UpdateChannel` sent upstream, and returns its `nominal_hash_rate` and
+/// `max_target`.
+async fn next_update_channel(sniffer: &sniffer::Sniffer<'_>) -> (f32, Target) {
+    sniffer
+        .wait_for_message_type(MessageDirection::ToUpstream, MESSAGE_TYPE_UPDATE_CHANNEL)
+        .await;
+    loop {
+        match sniffer.next_message_from_downstream() {
+            Some((_, AnyMessageOwned::Mining(parsers_sv2::MiningOwned::UpdateChannel(update)))) => {
+                return (
+                    update.nominal_hash_rate,
+                    Target::from_le_bytes(update.max_target.to_array()),
+                );
+            }
+            Some(_) => continue,
+            None => panic!("Expected UpdateChannel message"),
+        }
+    }
 }
 
 // This test verifies whether we can spawn multiple tproxy in the

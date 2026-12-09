@@ -158,8 +158,11 @@ difficulty but not the upstream target are accepted from the miner and not forwa
 - **Initial difficulty**: with `enable_vardiff = true`, vardiff starts from the difficulty derived
   from `min_individual_miner_hashrate` and `shares_per_minute`, which tProxy also requests as the
   channel's `max_target`, the easiest target the upstream may assign. With
-  `enable_vardiff = false`, tProxy accepts any target and a miner starts at the upstream's target
-  for the channel; `shares_per_minute` is then only used to derive the hashrate reported for it.
+  `enable_vardiff = false`, a miner starts at the upstream's target for the channel, and
+  `shares_per_minute` derives the hashrate reported for it. tProxy then accepts any target on a
+  miner's own channel, while the shared channel of aggregated mode keeps that `max_target`: it
+  declares no hashrate while no miner is on it, and the next miner would otherwise start from
+  about the easiest target.
 - **Vardiff updates**: each update is sent upstream as an `UpdateChannel` whose `max_target` is
   the new target (in aggregated mode, the hardest across miners). An easier target applies right
   away; a harder one applies as far as the upstream target allows, and fully once the upstream
@@ -387,7 +390,10 @@ authority_pubkey = "backup_pool_pubkey"
   - Reduced upstream connection overhead
   - Shared work distribution
   - Opened as soon as the upstream accepts `SetupConnection`, before any miner connects, declaring
-    no hashrate when vardiff is enabled
+    no hashrate
+  - Updated with `UpdateChannel` whenever a miner's channel opens or closes, declaring the total
+    hashrate of the miners on it: their vardiff estimates, or `min_individual_miner_hashrate` for
+    each miner when vardiff is disabled, as tProxy then does not estimate it
 
 - **Non-Aggregated Mode**: Each miner gets individual upstream channel
   - Better isolation between miners

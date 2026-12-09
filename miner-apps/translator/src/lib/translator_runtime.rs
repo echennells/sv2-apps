@@ -513,21 +513,14 @@ impl TranslatorRuntime<UpstreamReady> {
         // channel. Miners that connect before it opens are served once it does.
         if self.tproxy_mode.is_aggregated() {
             info!("Opening the aggregated upstream channel...");
-            let config = &self.translator.config.downstream_difficulty_config;
             // No miner is connected yet, and the spec requires a proxy with no device connected
-            // to declare 0.0. Without vardiff tProxy never sends `UpdateChannel`, so a 0.0 would
-            // never be corrected and the upstream would set the shared channel's target for no
-            // hashrate: it declares the configured minimum.
-            let hashrate = if config.enable_vardiff {
-                0.0
-            } else {
-                config.min_individual_miner_hashrate
-            };
+            // to declare 0.0. Miners are declared with `UpdateChannel` as their channels open and
+            // close, and the channel's `max_target` bounds the target the next miner starts from.
             let user_identity = self.state.sv1_server.user_identity().clone();
             if let Err(e) = self
                 .state
                 .sv1_server
-                .send_open_channel_request(AGGREGATED_CHANNEL_REQUEST_ID, user_identity, hashrate)
+                .send_open_channel_request(AGGREGATED_CHANNEL_REQUEST_ID, user_identity, 0.0)
                 .await
             {
                 error!("Failed to request the aggregated upstream channel: {e:?}");

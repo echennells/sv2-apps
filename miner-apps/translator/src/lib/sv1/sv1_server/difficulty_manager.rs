@@ -279,8 +279,13 @@ impl Sv1Server {
     }
 
     /// Returns aggregate difficulty state for downstreams with an opened mining channel.
+    ///
+    /// Without vardiff each of them counts as `min_individual_miner_hashrate`: tProxy then does
+    /// not estimate a miner's hashrate, and the one it records is implied by the target of the
+    /// shared channel, so it covers every miner on that channel.
     #[allow(clippy::result_large_err)]
     fn aggregated_downstream_snapshot(&self) -> TproxyResult<AggregatedSnapshot, error::Sv1Server> {
+        let config = &self.config.downstream_difficulty_config;
         let mut total_hashrate: Hashrate = 0.0;
         let mut min_target: Option<Target> = None;
         let mut has_open_downstream = false;
@@ -291,8 +296,12 @@ impl Sv1Server {
                 .downstream_data
                 .with(|data| {
                     data.channel_id.map(|_| {
-                        data.hashrate
-                            .expect("vardiff implies downstream must have a hashrate")
+                        if config.enable_vardiff {
+                            data.hashrate
+                                .expect("vardiff implies downstream must have a hashrate")
+                        } else {
+                            config.min_individual_miner_hashrate
+                        }
                     })
                 })
                 .map_err(TproxyError::shutdown)?;
@@ -491,12 +500,16 @@ impl Sv1Server {
             })
     }
 
-    /// Returns the `max_target` tProxy opens a channel with: with vardiff, the target of
-    /// `min_individual_miner_hashrate` at `shares_per_minute`; without, the maximum target, as the
-    /// upstream then sets the difficulty.
+    /// Returns the `max_target` tProxy opens a channel with: the target of
+    /// `min_individual_miner_hashrate` at `shares_per_minute`, or the maximum target for a miner's
+    /// own channel without vardiff, as the upstream then sets the difficulty.
+    ///
+    /// The shared channel of aggregated mode keeps that bound without vardiff: it declares no
+    /// hashrate while no miner is on it, an unbounded upstream would then give it about the
+    /// easiest target, and the next miner would start from that target.
     pub(super) fn channel_max_target(&self) -> Target {
         let config = &self.config.downstream_difficulty_config;
-        if config.enable_vardiff {
+        if config.enable_vardiff || self.mode.is_aggregated() {
             hash_rate_to_target(
                 config.min_individual_miner_hashrate as f64,
                 self.shares_per_minute as f64,

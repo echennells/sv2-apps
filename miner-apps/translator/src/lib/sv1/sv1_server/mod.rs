@@ -1151,8 +1151,8 @@ impl Sv1Server {
 
                         // Opening a downstream changes the aggregate just like disconnecting one.
                         // Refresh it now so the newly active hashrate is not left out until the
-                        // next vardiff update.
-                        if self.mode.is_aggregated() && vardiff_enabled {
+                        // next vardiff update, of which there is none without vardiff.
+                        if self.mode.is_aggregated() {
                             self.send_update_channel_on_downstream_state_change()
                                 .await?;
                         }
@@ -1516,7 +1516,7 @@ impl Sv1Server {
     /// status message is received. It:
     /// - Removes the downstream from the downstreams map
     /// - Removes vardiff state (if enabled)
-    /// - Sends UpdateChannel if needed (aggregated mode with vardiff)
+    /// - Sends UpdateChannel (aggregated mode)
     /// - Sends CloseChannel message to ChannelManager (non-aggregated mode)
     ///
     /// # Arguments
@@ -1542,15 +1542,12 @@ impl Sv1Server {
             info!(
                 "🔌 Downstream: {downstream_id} disconnected and removed from sv1 server downstreams"
             );
-            // In aggregated mode, send UpdateChannel to reflect the new state (only if vardiff
-            // enabled)
-            if self.config.downstream_difficulty_config.enable_vardiff {
-                if let Err(e) = self.send_update_channel_on_downstream_state_change().await {
-                    error!(
-                        "Failed to send UpdateChannel after downstream {} disconnect: {:?}",
-                        downstream_id, e
-                    );
-                }
+            // In aggregated mode, send UpdateChannel to reflect the new state
+            if let Err(e) = self.send_update_channel_on_downstream_state_change().await {
+                error!(
+                    "Failed to send UpdateChannel after downstream {} disconnect: {:?}",
+                    downstream_id, e
+                );
             }
 
             let channel_id = downstream
@@ -4539,7 +4536,7 @@ mod tests {
     }
 
     // The shared channel of aggregated mode is requested under its reserved request ID, which no
-    // miner request can take. Without vardiff it is not bound by a `max_target`.
+    // miner request can take. Without vardiff it is still bound by the target a miner starts from.
     #[tokio::test]
     async fn aggregated_channel_request_uses_the_reserved_request_id() {
         let (server, _to_server, from_server) = server_with_channels(true);
@@ -4567,7 +4564,7 @@ mod tests {
         );
         assert_eq!(
             Target::from_le_bytes(open.max_target.to_array()),
-            Target::from_le_bytes([0xff; 32])
+            hash_rate_to_target(100.0, 5.0).unwrap()
         );
     }
 
@@ -4614,6 +4611,96 @@ mod tests {
         assert_eq!(
             Target::from_le_bytes(open.max_target.to_array()),
             hash_rate_to_target(100.0, 5.0).unwrap()
+        );
+    }
+
+    // Without vardiff a miner's own channel is not bound by a `max_target`, as the upstream sets
+    // the difficulty for the hashrate it declares.
+    #[tokio::test]
+    async fn per_miner_channel_request_without_vardiff_is_not_bound() {
+        let (server, _to_server, from_server) = server_with_channels(false);
+        let _events = register_test_downstream(&server, 1, None, 200.0, false);
+        server.open_extended_mining_channel(1, 1).await.unwrap();
+
+        let (MiningOwned::OpenExtendedMiningChannel(open), _) = from_server.try_recv().unwrap()
+        else {
+            panic!("expected channel open");
+        };
+        assert_eq!(open.nominal_hash_rate, 100.0);
+        assert_eq!(
+            Target::from_le_bytes(open.max_target.to_array()),
+            Target::from_le_bytes([0xff; 32])
+        );
+    }
+
+    /// Opens the channels of two miners registered at 300 and 500 H/s on the shared channel,
+    /// whose upstream target is that of 400 H/s, then disconnects them, and returns the
+    /// `nominal_hash_rate` and `max_target` of every `UpdateChannel` sent meanwhile.
+    async fn aggregated_updates_as_miners_open_and_leave(vardiff: bool) -> Vec<(Hashrate, Target)> {
+        let (server, to_server, from_server) = if vardiff {
+            vardiff_server(true)
+        } else {
+            server_with_channels(true)
+        };
+        let upstream_target = hash_rate_to_target(400.0, 5.0).unwrap();
+        let first_target = hash_rate_to_target(100.0, 5.0).unwrap();
+        for (downstream_id, channel_id, hashrate) in [(7, 9, 300.0), (8, 10, 500.0)] {
+            let _events = register_test_downstream(&server, downstream_id, None, hashrate, false);
+            open_test_channel(
+                &server,
+                &to_server,
+                downstream_id,
+                channel_id,
+                upstream_target,
+                first_target,
+            )
+            .await;
+        }
+        for downstream_id in [7, 8] {
+            server
+                .handle_downstream_disconnect(downstream_id)
+                .await
+                .unwrap();
+        }
+
+        let mut updates = Vec::new();
+        while let Ok((message, _)) = from_server.try_recv() {
+            if let MiningOwned::UpdateChannel(update) = message {
+                updates.push((
+                    update.nominal_hash_rate,
+                    Target::from_le_bytes(update.max_target.to_array()),
+                ));
+            }
+        }
+        updates
+    }
+
+    // Without vardiff tProxy does not estimate a miner's hashrate, so each miner on the shared
+    // channel counts as the configured minimum, whatever its upstream target implies, and the
+    // channel stays bound by the target a miner starts from. Once the last miner leaves, it
+    // declares no hashrate again.
+    #[tokio::test]
+    async fn aggregated_channel_without_vardiff_counts_each_miner_at_the_configured_minimum() {
+        let bound = hash_rate_to_target(100.0, 5.0).unwrap();
+        assert_eq!(
+            aggregated_updates_as_miners_open_and_leave(false).await,
+            [(100.0, bound), (200.0, bound), (100.0, bound), (0.0, bound)]
+        );
+    }
+
+    // With vardiff each miner on the shared channel counts as its vardiff estimate, and the
+    // channel is bound by the hardest of their targets until the last miner leaves.
+    #[tokio::test]
+    async fn aggregated_channel_with_vardiff_counts_each_miner_at_its_estimate() {
+        let target = |hashrate: f64| hash_rate_to_target(hashrate, 5.0).unwrap();
+        assert_eq!(
+            aggregated_updates_as_miners_open_and_leave(true).await,
+            [
+                (300.0, target(300.0)),
+                (800.0, target(500.0)),
+                (500.0, target(500.0)),
+                (0.0, target(100.0)),
+            ]
         );
     }
 
